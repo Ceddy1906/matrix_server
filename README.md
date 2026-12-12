@@ -172,6 +172,7 @@ Sends a question to a room and waits for a reply. Once a matching reply arrives,
 | `room_id` | string | ✓ | — | Selected from configured rooms |
 | `question` | string | ✓ | — | Question text |
 | `options` | list of strings | | `[]` | If set, only these exact replies (or emoji reactions) are accepted |
+| `add_reactions` | boolean | | `false` | Adds every option as a reaction below the question, so it only needs a tap. Do not use it when the sending account is your own |
 | `timeout` | integer (seconds) | | `1800` | How long to wait. Min 60, max 7200 |
 
 **Example — free-text reply:**

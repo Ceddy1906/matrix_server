@@ -269,6 +269,20 @@ class MatrixClient:
             return None
         return resp.event_id
 
+    async def async_send_reaction(self, room_id: str, event_id: str, key: str) -> str | None:
+        """React to an event. Returns the reaction's event_id, or None on failure."""
+        resp = await self._client.room_send(
+            room_id=room_id,
+            message_type="m.reaction",
+            content={
+                "m.relates_to": {"rel_type": "m.annotation", "event_id": event_id, "key": key}
+            },
+        )
+        if not isinstance(resp, RoomSendResponse):
+            _LOGGER.warning("send_reaction fehlgeschlagen (%s): %s", room_id, resp)
+            return None
+        return resp.event_id
+
     async def async_send_image(
         self, room_id: str, file_path: str, caption: str | None = None
     ) -> bool:

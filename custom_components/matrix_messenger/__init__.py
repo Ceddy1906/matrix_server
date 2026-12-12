@@ -55,6 +55,7 @@ class PendingQuestion:
     options: list[str]
     expires_at: float
     event_id: str
+    own_reaction_ids: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -324,6 +325,17 @@ def _inject_service_descriptions(
                 "required": False,
                 "selector": {"object": {}},
             },
+            "add_reactions": {
+                "name": "Reaktionen vorgeben",
+                "description": (
+                    "Setzt jede Antwortoption als Reaktion unter die Frage, sodass "
+                    "man nur noch antippen muss. Nicht verwenden, wenn der sendende "
+                    "Account dein eigener ist."
+                ),
+                "required": False,
+                "default": False,
+                "selector": {"boolean": {}},
+            },
             "timeout": {
                 "name": "Timeout (Sekunden)",
                 "description": "Wartezeit. Standard: 1800 s (30 Minuten).",
@@ -447,13 +459,14 @@ def _register_services(
                 raise HomeAssistantError(f"Frage konnte nicht an {room_id} gesendet werden")
 
             qid = str(uuid.uuid4())
-            data.pending_questions[qid] = PendingQuestion(
+            pending = PendingQuestion(
                 question_id=qid,
                 room_id=room_id,
                 options=options,
                 expires_at=time.monotonic() + timeout,
                 event_id=event_id,
             )
+            data.pending_questions[qid] = pending
             _LOGGER.debug("Frage %s wartet auf Antwort in Raum %s", qid, room_id)
 
             if data.sync_task is None or data.sync_task.done():
@@ -461,6 +474,17 @@ def _register_services(
                     _sync_loop(hass, entry, data, stop_when_idle=True),
                     name=f"{DOMAIN}_sync_{entry.entry_id}",
                 )
+
+            if call.data["add_reactions"]:
+                for option in options:
+                    # A missing reaction must not fail the question itself.
+                    try:
+                        reaction_id = await data.client.async_send_reaction(room_id, event_id, option)
+                    except Exception:
+                        _LOGGER.warning("Reaktion %s konnte nicht gesetzt werden", option, exc_info=True)
+                        continue
+                    if reaction_id:
+                        pending.own_reaction_ids.add(reaction_id)
 
         hass.services.async_register(
             DOMAIN,
@@ -496,6 +520,7 @@ def _register_services(
                     vol.Required("room_id"): room_validator,
                     vol.Required("question"): str,
                     vol.Optional("options", default=[]): [str],
+                    vol.Optional("add_reactions", default=False): bool,
                     vol.Optional("timeout", default=DEFAULT_QUESTION_TIMEOUT): vol.All(
                         int, vol.Range(min=60, max=7200)
                     ),
@@ -665,7 +690,13 @@ async def _handle_reaction(
     if not data.pending_questions:
         return
 
-    content: dict = getattr(event, "source", {}).get("content", {})
+    source: dict = getattr(event, "source", {})
+    # Reactions sent with our own access token (the suggested answers) carry a
+    # transaction_id. nio does not copy it onto reaction events.
+    if source.get("unsigned", {}).get("transaction_id"):
+        return
+
+    content: dict = source.get("content", {})
     relates_to: dict = content.get("m.relates_to", {})
     if relates_to.get("rel_type") != "m.annotation":
         return
@@ -673,6 +704,8 @@ async def _handle_reaction(
     for question in list(data.pending_questions.values()):
         # Only reactions on the question itself count.
         if question.room_id != room.room_id or question.event_id != relates_to.get("event_id"):
+            continue
+        if getattr(event, "event_id", None) in question.own_reaction_ids:
             continue
         response = _match_option(relates_to.get("key", ""), question.options)
         if response is None:
