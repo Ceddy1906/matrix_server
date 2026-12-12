@@ -17,7 +17,11 @@ from typing import Any
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+)
 
 from .auth import run_with_reauth
 from .config_flow import _effective_rooms, _effective_sync
@@ -50,6 +54,7 @@ class PendingQuestion:
     room_id: str
     options: list[str]
     expires_at: float
+    event_id: str
 
 
 @dataclass
@@ -435,7 +440,11 @@ def _register_services(
             if options:
                 text = f"{question}\n\nMögliche Antworten: {' / '.join(options)}"
 
-            await run_with_reauth(hass, entry, data.client.async_send_message(room_id, text))
+            event_id = await run_with_reauth(
+                hass, entry, data.client.async_send_message(room_id, text)
+            )
+            if not event_id:
+                raise HomeAssistantError(f"Frage konnte nicht an {room_id} gesendet werden")
 
             qid = str(uuid.uuid4())
             data.pending_questions[qid] = PendingQuestion(
@@ -443,6 +452,7 @@ def _register_services(
                 room_id=room_id,
                 options=options,
                 expires_at=time.monotonic() + timeout,
+                event_id=event_id,
             )
             _LOGGER.debug("Frage %s wartet auf Antwort in Raum %s", qid, room_id)
 
@@ -573,6 +583,46 @@ def _cancel_sync(data: MatrixEntryData) -> None:
 # ------------------------------------------------------------------
 
 
+def _normalize_answer(value: str) -> str:
+    """Make answers comparable.
+
+    Clients append the emoji variation selector (U+FE0F) or a skin tone to
+    emojis, so "👍️" and "👍🏽" must match the option "👍".
+    """
+    value = re.sub("[\ufe0e\ufe0f\U0001f3fb-\U0001f3ff]", "", value)
+    return value.strip().casefold()
+
+
+def _match_option(answer: str, options: list[str]) -> str | None:
+    """Return the matching option as configured, or the answer if any is allowed."""
+    if not options:
+        return answer
+    wanted = _normalize_answer(answer)
+    return next((opt for opt in options if _normalize_answer(opt) == wanted), None)
+
+
+def _fire_response(
+    hass: HomeAssistant,
+    data: MatrixEntryData,
+    question: PendingQuestion,
+    response: str,
+    response_type: str,
+    sender: str,
+) -> None:
+    data.pending_questions.pop(question.question_id, None)
+    hass.bus.async_fire(
+        EVENT_MATRIX_RESPONSE,
+        {
+            "question_id": question.question_id,
+            "room_id": question.room_id,
+            "response": response,
+            "response_type": response_type,
+            "sender": sender,
+        },
+    )
+    _LOGGER.debug("Antwort auf Frage %s empfangen: %s", question.question_id, response)
+
+
 async def _handle_message(
     hass: HomeAssistant,
     data: MatrixEntryData,
@@ -580,29 +630,28 @@ async def _handle_message(
     event: Any,
 ) -> None:
     """Match an incoming text message against open questions."""
-    if not data.pending_questions:
+    # Messages sent with our own access token (the question itself, other
+    # notifications from HA) carry a transaction_id and are never answers.
+    if not data.pending_questions or getattr(event, "transaction_id", None):
         return
 
-    response_text: str = getattr(event, "body", "")
+    relates_to = getattr(event, "source", {}).get("content", {}).get("m.relates_to", {})
+    reply_to = relates_to.get("m.in_reply_to", {}).get("event_id")
 
-    for qid, question in list(data.pending_questions.items()):
-        if question.room_id != room.room_id:
-            continue
-        if question.options and response_text not in question.options:
-            continue
+    # Drop the quoted part that some clients put in front of a reply.
+    body: str = getattr(event, "body", "")
+    if reply_to and body.startswith("> "):
+        body = body.partition("\n\n")[2] or body
 
-        data.pending_questions.pop(qid, None)
-        hass.bus.async_fire(
-            EVENT_MATRIX_RESPONSE,
-            {
-                "question_id": qid,
-                "room_id": room.room_id,
-                "response": response_text,
-                "response_type": "text",
-                "sender": event.sender,
-            },
-        )
-        _LOGGER.debug("Antwort auf Frage %s empfangen: %s", qid, response_text)
+    questions = [q for q in data.pending_questions.values() if q.room_id == room.room_id]
+    # A reply to a specific question only answers that one.
+    replied = [q for q in questions if q.event_id == reply_to]
+
+    for question in replied or questions:
+        response = _match_option(body.strip(), question.options)
+        if response is None:
+            continue
+        _fire_response(hass, data, question, response, "text", event.sender)
         break
 
 
@@ -621,24 +670,12 @@ async def _handle_reaction(
     if relates_to.get("rel_type") != "m.annotation":
         return
 
-    emoji: str = relates_to.get("key", "")
-
-    for qid, question in list(data.pending_questions.items()):
-        if question.room_id != room.room_id:
+    for question in list(data.pending_questions.values()):
+        # Only reactions on the question itself count.
+        if question.room_id != room.room_id or question.event_id != relates_to.get("event_id"):
             continue
-        if question.options and emoji not in question.options:
+        response = _match_option(relates_to.get("key", ""), question.options)
+        if response is None:
             continue
-
-        data.pending_questions.pop(qid, None)
-        hass.bus.async_fire(
-            EVENT_MATRIX_RESPONSE,
-            {
-                "question_id": qid,
-                "room_id": room.room_id,
-                "response": emoji,
-                "response_type": "emoji",
-                "sender": event.sender,
-            },
-        )
-        _LOGGER.debug("Emoji-Reaktion auf Frage %s empfangen: %s", qid, emoji)
+        _fire_response(hass, data, question, response, "emoji", event.sender)
         break

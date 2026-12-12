@@ -24,6 +24,11 @@ from nio import (
     WhoamiResponse,
 )
 
+try:
+    from nio import ReactionEvent
+except ImportError:  # ältere matrix-nio-Versionen liefern Reaktionen als UnknownEvent
+    ReactionEvent = None
+
 _LOGGER = logging.getLogger(__name__)
 
 MessageCallback = Callable[[Any, Any], Awaitable[None]]
@@ -106,6 +111,8 @@ class MatrixClient:
         )
         self._client.add_event_callback(self._on_message, RoomMessageText)
         self._client.add_event_callback(self._on_unknown_event, UnknownEvent)
+        if ReactionEvent is not None:
+            self._client.add_event_callback(self._on_reaction, ReactionEvent)
         if self._encryption_enabled:
             self._client.add_event_callback(self._on_megolm, MegolmEvent)
 
@@ -249,8 +256,8 @@ class MatrixClient:
             result[room_id] = name
         return result
 
-    async def async_send_message(self, room_id: str, message: str) -> bool:
-        """Send a plain-text message. Returns True on success."""
+    async def async_send_message(self, room_id: str, message: str) -> str | None:
+        """Send a plain-text message. Returns the event_id, or None on failure."""
         resp = await self._client.room_send(
             room_id=room_id,
             message_type="m.room.message",
@@ -259,8 +266,8 @@ class MatrixClient:
         if not isinstance(resp, RoomSendResponse):
             _raise_if_auth_error(resp)
             _LOGGER.error("send_message fehlgeschlagen (%s): %s", room_id, resp)
-            return False
-        return True
+            return None
+        return resp.event_id
 
     async def async_send_image(
         self, room_id: str, file_path: str, caption: str | None = None
@@ -357,11 +364,11 @@ class MatrixClient:
             _raise_if_auth_error(resp)
             _LOGGER.debug("Sync fehlgeschlagen: %s", resp)
 
-    async def async_send_to_user(self, user_id: str, message: str) -> bool:
+    async def async_send_to_user(self, user_id: str, message: str) -> str | None:
         """Send a direct message to a Matrix user. Finds or creates a DM room."""
         room_id = await self._find_or_create_dm(user_id)
         if not room_id:
-            return False
+            return None
         return await self.async_send_message(room_id, message)
 
     async def _find_or_create_dm(self, user_id: str) -> str | None:
@@ -426,11 +433,14 @@ class MatrixClient:
 
     async def _on_unknown_event(self, room: Any, event: UnknownEvent) -> None:
         if event.type == "m.reaction":
-            for cb in self._reaction_callbacks:
-                try:
-                    await cb(room, event)
-                except Exception:
-                    _LOGGER.exception("Fehler im Reaktions-Callback")
+            await self._on_reaction(room, event)
+
+    async def _on_reaction(self, room: Any, event: Any) -> None:
+        for cb in self._reaction_callbacks:
+            try:
+                await cb(room, event)
+            except Exception:
+                _LOGGER.exception("Fehler im Reaktions-Callback")
 
     async def _on_megolm(self, room: Any, event: MegolmEvent) -> None:
         _LOGGER.debug("Undecryptable MegolmEvent in %s (fehlende Session-Keys?)", room.room_id)
